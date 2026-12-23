@@ -56,6 +56,15 @@ The hub only talks to phones it has paired with. Give this library its own user:
    You are asked for the code and password. The credentials are saved to
    `~/.config/aioatagarage/credentials.json` (mode 600).
 
+Pairing also records the hub's certificate. From then on credentials are only sent
+to a device that shows the same one. If the hub's certificate really changes
+(`AtaCertificateError`), pair again.
+
+> [!WARNING]
+> The one cloud call in pairing doesn't verify the server's certificate, so pair
+> on a network you trust. [docs/protocol.md](docs/protocol.md#pairing) has the
+> details.
+
 Use a separate app user for each program. The hub keeps one session per user, so
 two programs sharing one user keep logging each other out.
 
@@ -85,6 +94,26 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+A command returns once the hub reports it done or the door's status shows what you
+asked for. The hub doesn't say which command a result belongs to, so there are
+limits: any movement of the door confirms a preset, and any movement towards it a set
+position, even one that began just before the command. A status showing the auxiliary
+output on confirms turning it on, even one from just before. `set_parameter` can't be
+checked against the door's status.
+
+For up to a few minutes after another command (until the next login), a result may not
+be told apart from the earlier command's. In that time `set_parameter` may stay
+unconfirmed, and a refusal may raise `AtaNotConfirmedError` instead of
+`AtaCommandError`, even for a command that worked if it was the other one that was
+refused.
+
+Two errors need care, because nothing is sent again for you:
+
+- `AtaCommandExpiredError`: the hub wasn't ready within 10 seconds, so the command
+  was **not** sent. Close, stop, light and lockout commands never expire.
+- `AtaNotConfirmedError`: it was sent, but no result came. The door **may** have
+  moved, so read its state first.
 
 ## Command line
 

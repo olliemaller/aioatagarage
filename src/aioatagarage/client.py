@@ -12,6 +12,10 @@ credentials makes both fail, so share one AtaHub per pairing.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterator
+import contextlib
+from dataclasses import dataclass
+from functools import partial
 import json
 import logging
 import ssl
@@ -30,16 +34,28 @@ from .const import (
     LIGHT,
     PARAMETER_FIELDS,
     PHONE_LOCKOUT,
+    POSITION_BASE,
+    POSITION_MAX,
+    POSITION_MIN,
+    POSITION_STEP,
     REMOTE_LOCKOUT,
     SDK_HEADERS,
     SDK_PORT,
     SESSION_LIFETIME,
 )
 from .crypto import control_encrypt, hmac_b64
-from .exceptions import AtaAuthError, AtaCommandError, AtaConnectionError
+from .exceptions import (
+    AtaAuthError,
+    AtaCommandError,
+    AtaCommandExpiredError,
+    AtaConnectionError,
+    AtaNotConfirmedError,
+)
 from .models import (
+    MALFORMED,
     Activity,
     Credentials,
+    DoorState,
     DoorStatus,
     HubInfo,
     SdkInfo,
@@ -51,18 +67,45 @@ from .models import (
     parse_sdk_info,
     position_command,
 )
-from .transport import hub_ssl_context
+from .transport import hub_ssl_context, unreachable
 
 _LOGGER = logging.getLogger(__name__)
 
 ASYNC_RESULT_DELAY = 1.5
 """processState 1 means accepted; the result lands in app/res/messages."""
+ASYNC_RESULT_POLLS = 3
+"""How often to look for that result before calling the command unconfirmed."""
+
+COMMAND_MAX_AGE = 10.0
+"""Seconds a command may wait for its turn. After that it isn't sent."""
+NEVER_EXPIRES = frozenset(
+    {CMD_CLOSE, CMD_STOP, *LIGHT, *REMOTE_LOCKOUT, *PHONE_LOCKOUT}
+)
+"""Late but harmless, or (close, stop) better late than never. The auxiliary
+output does expire: it can drive a second door or a lock."""
+SESSION_MARGIN = 5.0
+"""Log in again before a change if the session is this close to its end: the hub
+queues results per session. Close and stop go out at once instead."""
+TOGGLE_PAIRS = {
+    command: pair
+    for pair in (LIGHT, AUXILIARY, REMOTE_LOCKOUT, PHONE_LOCKOUT)
+    for command in pair
+}
+
+
+@contextlib.contextmanager
+def _readable(what: str) -> Iterator[None]:
+    """Turn a reply of the wrong shape into an AtaConnectionError."""
+    try:
+        yield
+    except MALFORMED as err:
+        raise AtaConnectionError(f"{what}: unreadable reply") from err
 
 
 def _command_error(message: dict[str, Any]) -> AtaCommandError:
     try:
         body = json.loads(message.get("data") or "{}")
-    except ValueError:
+    except (TypeError, ValueError):
         body = {}
     if not isinstance(body, dict):
         body = {}
@@ -79,9 +122,54 @@ def _completed(messages: list[dict[str, Any]]) -> list[Any]:
             continue
         try:
             out.append(json.loads(message.get("data") or "{}"))
-        except ValueError:
+        except (TypeError, ValueError):
             continue
     return out
+
+
+@dataclass(eq=False)
+class _Change:
+    """A change the hub was asked for and hasn't answered yet."""
+
+    device_id: str
+    shows: Callable[[DoorStatus], bool]
+    """Whether a door status shows what was asked for."""
+    pulse: bool = False
+    """What was asked for may be over at once, so an earlier status counts too."""
+    sent: bool = False
+    waiting: bool = True
+    done: bool = False
+    answered: bool = False
+    """The hub's own result came, so no other can follow. A door status isn't one."""
+    unclear: bool = False
+    """The hub refused something, but maybe another command."""
+    refused: AtaCommandError | None = None
+
+
+def _shows(command: int, door: DoorStatus) -> bool:
+    """Whether the door is doing, or has done, what the command asks."""
+    if command == CMD_OPEN:
+        return door.state in (DoorState.OPEN, DoorState.OPENING)
+    if command == CMD_CLOSE:
+        return door.state in (DoorState.CLOSED, DoorState.CLOSING)
+    if command == CMD_STOP:
+        return not door.moving and door.position >= 0
+    if pair := TOGGLE_PAIRS.get(command):
+        toggles = (
+            door.light,
+            door.auxiliary,
+            door.remote_lockout,
+            door.phone_lockout,
+        )
+        # The hub offers the command that would undo the current state.
+        return any(t and t.command in pair and t.command != command for t in toggles)
+    target = 5 * (command - POSITION_BASE)
+    if POSITION_MIN <= target <= POSITION_MAX:
+        if door.moving:
+            return (door.rate > 0) == (door.position < target)
+        return door.position >= 0 and abs(door.position - target) < POSITION_STEP
+    # shortcut: a preset's position isn't known, so any movement counts.
+    return door.moving
 
 
 async def fetch_sdk_info(
@@ -100,6 +188,7 @@ async def fetch_sdk_info(
             ssl=(ssl_context or hub_ssl_context()) if scheme == "https" else False,
             headers=SDK_HEADERS,
             data="{}",
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as response:
             if response.status != 200:
@@ -108,14 +197,21 @@ async def fetch_sdk_info(
     except TimeoutError as err:
         raise AtaConnectionError(f"timed out asking {host} for sdk/info") from err
     except aiohttp.ClientError as err:
-        raise AtaConnectionError(f"cannot reach {host}: {err}") from err
+        raise unreachable(host, err) from err
+    except ValueError as err:
+        raise AtaConnectionError(f"{host} is not a SmartDoor hub") from err
     if not isinstance(body, dict) or not body.get("bsid"):
         raise AtaConnectionError(f"{host} is not a SmartDoor hub")
-    return parse_sdk_info(body)
+    with _readable("sdk/info"):
+        return parse_sdk_info(body)
 
 
 class AtaHub:
-    """One paired hub. Every call is serialised; safe to share between tasks."""
+    """One paired hub. Every call is serialised; safe to share between tasks.
+
+    Only a hub showing the certificate in `credentials.hub_fingerprint` is
+    accepted, unless that is empty or you pass your own `ssl_context`.
+    """
 
     def __init__(
         self,
@@ -131,7 +227,9 @@ class AtaHub:
         self.credentials = credentials
         self._http = session
         self._ssl: ssl.SSLContext | bool = (
-            (ssl_context or hub_ssl_context()) if scheme == "https" else False
+            (ssl_context or hub_ssl_context(credentials.hub_fingerprint))
+            if scheme == "https"
+            else False
         )
         self._base = f"{scheme}://{host}:{port}"
         self._session_id = ""
@@ -141,6 +239,9 @@ class AtaHub:
         # Door events picked up while a command waited for its own result,
         # handed to the next events() call so none are lost.
         self._pending: list[DoorStatus] = []
+        # Changes sent in this session without a known result, including the ones
+        # given up on: their result can still turn up.
+        self._changes: list[_Change] = []
 
     # ----------------------------------------------------------------- reads
 
@@ -150,11 +251,12 @@ class AtaHub:
             await self._login()
 
     async def doors(self) -> dict[str, DoorStatus]:
-        """Every door these credentials can see, keyed by device ID."""
-        doors: dict[str, DoorStatus] = {}
-        for body in _completed(await self._call("app/res/devices/fetch", {})):
-            if isinstance(body, dict):
-                doors.update(parse_fetch(body))
+        """Every door these credentials can see, keyed by device ID.
+
+        Newer than any event picked up before it, so those are dropped.
+        """
+        doors = await self._fetch({})
+        self._pending.clear()
         return doors
 
     async def device_ids(self) -> tuple[str, ...]:
@@ -163,12 +265,20 @@ class AtaHub:
 
     async def status(self, device_id: str) -> DoorStatus:
         """One door's status. Matches by ID, so two-door hubs work."""
-        for body in _completed(
-            await self._call("app/res/devices/fetch", {"deviceId": device_id})
-        ):
-            if isinstance(body, dict) and (door := parse_fetch(body).get(device_id)):
-                return door
-        return DoorStatus(device_id=device_id)
+        doors = await self._fetch({"deviceId": device_id})
+        return doors.get(device_id) or DoorStatus(device_id=device_id)
+
+    async def _fetch(self, request: dict[str, Any]) -> dict[str, DoorStatus]:
+        """The hub's door list. No list is an error, not a hub without doors."""
+        messages = await self._call("app/res/devices/fetch", request)
+        doors: dict[str, DoorStatus] | None = None
+        with _readable("app/res/devices/fetch"):
+            for body in _completed(messages):
+                if isinstance(body, dict) and isinstance(body.get("devices"), list):
+                    doors = {**(doors or {}), **parse_fetch(body)}
+        if doors is None:
+            raise AtaConnectionError("the hub didn't send its door list")
+        return doors
 
     async def events(self) -> list[DoorStatus]:
         """Drain the session's change queue: one full status per change.
@@ -176,9 +286,37 @@ class AtaHub:
         Answers at once and is usually empty, so polling it every second is
         cheap. It is how wall-button and remote presses show up within a second.
         """
-        fresh = parse_events(await self._call("app/res/messages", None))
-        found, self._pending = [*self._pending, *fresh], []
+        await self._drain()
+        found, self._pending = self._pending, []
         return found
+
+    async def _drain(self) -> None:
+        messages = await self._call("app/res/messages", None)
+        self._pending.extend(parse_events(messages))
+        # A result doesn't say which command it is for, so it only counts as one
+        # command's answer while no other can still get one. A door status speaks
+        # for itself; the last one wins, as the queue can start with older ones.
+        alone = len(self._changes) == 1
+        latest: dict[str, DoorStatus] = {}
+        for message in messages:
+            doors = parse_events([message])
+            latest.update({door.device_id: door for door in doors})
+            for change in self._changes:
+                if change.pulse and any(
+                    d.device_id == change.device_id and change.shows(d) for d in doors
+                ):
+                    change.done = True
+                if message.get("processState") == -1:
+                    change.unclear = not alone
+                    if alone and not change.answered:
+                        change.answered = True
+                        change.refused = _command_error(message)
+                elif message.get("processState") == 0 and alone and not doors:
+                    change.done = change.answered = True
+        for change in self._changes:
+            if (door := latest.get(change.device_id)) and change.shows(door):
+                change.done = True
+        self._changes = [c for c in self._changes if not c.answered]
 
     async def hub_info(self) -> HubInfo | None:
         """Name, firmware, MAC address and Wi-Fi signal."""
@@ -193,7 +331,8 @@ class AtaHub:
             await self._call("app/res/log", {"deviceId": device_id})
         ):
             if isinstance(body, dict):
-                return parse_log(body.get("logs") or [])
+                with _readable("app/res/log"):
+                    return parse_log(body.get("logs") or [])
         return []
 
     # -------------------------------------------------------------- commands
@@ -243,29 +382,98 @@ class AtaHub:
             raise ValueError(f"unknown parameter {name!r}") from None
         if not 0 <= seconds <= 65535:
             raise ValueError("seconds must be 0-65535")
-        for message in await self._call(
-            "app/res/devices/edit", {"deviceId": device_id, field: seconds}
-        ):
-            if message.get("processState") == -1:
-                raise _command_error(message)
+        await self._change("app/res/devices/edit", device_id, {field: seconds})
 
     async def command(self, device_id: str, command: int) -> None:
-        """Send a raw command code and wait for the hub to accept it."""
-        messages = await self._call(
-            "app/res/action", {"deviceId": device_id, "action": encode_action(command)}
+        """Send a raw command code and wait until it's done.
+
+        That is when the hub says so, or the door's own status shows it.
+
+        Raises AtaCommandExpiredError if it couldn't be sent in time (never for
+        close and stop), and AtaNotConfirmedError if it was sent but no result came.
+        """
+        await self._change(
+            "app/res/action",
+            device_id,
+            {"action": encode_action(command)},
+            shows=partial(_shows, command),
+            pulse=command == AUXILIARY[0],
+            urgent=command in (CMD_CLOSE, CMD_STOP),
+            deadline=None
+            if command in NEVER_EXPIRES
+            else time.monotonic() + COMMAND_MAX_AGE,
         )
+
+    async def _change(
+        self,
+        endpoint: str,
+        device_id: str,
+        request: dict[str, Any],
+        *,
+        shows: Callable[[DoorStatus], bool] = lambda _: False,
+        pulse: bool = False,
+        urgent: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        """Send one change to a door, once, and wait for its result."""
+        change = _Change(device_id, shows, pulse)
+        try:
+            messages = await self._call(
+                endpoint,
+                {"deviceId": device_id, **request},
+                change=change,
+                margin=0 if urgent else SESSION_MARGIN,
+                deadline=deadline,
+            )
+        except (AtaNotConfirmedError, asyncio.CancelledError):
+            if change.sent:  # its result can still come
+                change.waiting = False
+                self._changes.append(change)
+            raise
         for message in messages:
-            state = message.get("processState", -1)
-            if state == -1:
+            if message.get("processState") == -1:
                 raise _command_error(message)
-            if state == 1:
+        if any(message.get("processState") == 0 for message in messages):
+            return
+        self._changes.append(change)
+        try:
+            await self._result(change)
+        finally:
+            change.waiting = False
+
+    async def _result(self, change: _Change) -> None:
+        """Return once the change is done; raise if refused or not confirmed."""
+        try:
+            for _ in range(ASYNC_RESULT_POLLS):
                 await asyncio.sleep(ASYNC_RESULT_DELAY)
-                later = await self._call("app/res/messages", None)
-                self._pending.extend(parse_events(later))
-                for result in later:
-                    if result.get("processState") == -1:
-                        raise _command_error(result)
+                # Someone else may have read the result from the queue already.
+                if self._settled(change):
+                    return
+                await self._drain()
+                if self._settled(change):
+                    return
+            # The hub may stay silent when there was nothing to do.
+            shown = change.shows(await self.status(change.device_id))
+            if self._settled(change) or shown:
                 return
+        except (AtaAuthError, AtaConnectionError) as err:
+            if self._settled(change):
+                return
+            raise AtaNotConfirmedError(
+                f"sent, but its result couldn't be read: {err}"
+            ) from err
+        raise AtaNotConfirmedError("sent, but the hub gave no result")
+
+    @staticmethod
+    def _settled(change: _Change) -> bool:
+        """Whether the change is done. Raises if it was refused, or may have been."""
+        if change.refused:
+            raise change.refused
+        if change.unclear:
+            raise AtaNotConfirmedError(
+                "sent, but the hub refused this or another command"
+            )
+        return change.done
 
     # ------------------------------------------------------------- transport
 
@@ -282,6 +490,7 @@ class AtaHub:
                     "userPassword": creds.user_password,
                     "communicationType": 1,
                 },
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
                 if response.status in (401, 403):
@@ -295,49 +504,69 @@ class AtaHub:
         except TimeoutError as err:
             raise AtaConnectionError(f"timed out connecting to {self.host}") from err
         except aiohttp.ClientError as err:
-            raise AtaConnectionError(f"cannot reach {self.host}: {err}") from err
-        if not isinstance(reply, dict):
-            raise AtaAuthError("the hub gave no session")
-        try:
-            self._session_id = str(reply["sessionId"])
-            self._session_secret = str(reply["sessionSecret"])
-        except KeyError as err:
-            raise AtaAuthError("the hub gave no session") from err
+            raise unreachable(self.host, err) from err
+        except ValueError as err:
+            raise AtaConnectionError("connect: unreadable reply") from err
+        # Not a refusal (that is 401 or 403), so the credentials may still be good.
+        if (
+            not isinstance(reply, dict)
+            or not reply.get("sessionId")
+            or not reply.get("sessionSecret")
+        ):
+            raise AtaConnectionError("the hub gave no session")
+        self._session_id = str(reply["sessionId"])
+        self._session_secret = str(reply["sessionSecret"])
         self._session_at = time.monotonic()
+        self._changes = [change for change in self._changes if change.waiting]
         await self._backoff(reply.get("data"))
 
     @staticmethod
     async def _backoff(data: Any) -> None:
         """Wait out the hub's userAccess.nextAccess, if it asks for one."""
-        if isinstance(data, str):
-            try:
+        try:
+            if isinstance(data, str):
                 data = json.loads(data)
-            except ValueError:
-                return
-        if not isinstance(data, dict):
+            access = data.get("userAccess") or {}
+            wait_ms = int(access.get("nextAccess") or 0) - int(time.time() * 1000)
+        except MALFORMED:
             return
-        access = data.get("userAccess") or {}
-        wait_ms = int(access.get("nextAccess") or 0) - int(time.time() * 1000)
         if 0 < wait_ms < 30_000:
             _LOGGER.debug("hub asked for a %s ms pause", wait_ms)
             await asyncio.sleep(wait_ms / 1000 + 0.1)
 
-    def _session_stale(self) -> bool:
+    def _session_stale(self, margin: float) -> bool:
         return (
             not self._session_id
-            or time.monotonic() - self._session_at > SESSION_LIFETIME
+            or time.monotonic() - self._session_at > SESSION_LIFETIME - margin
         )
 
     async def _call(
-        self, endpoint: str, request: dict[str, Any] | None
+        self,
+        endpoint: str,
+        request: dict[str, Any] | None,
+        *,
+        change: _Change | None = None,
+        margin: float = 0,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
-        """POST one encrypted, signed request. Renews the session once on 403."""
+        """POST one encrypted, signed request. Renews the session once on 403.
+
+        A 403 means the hub did not act on it, so sending it again is safe. With
+        a `change`, any other failure after sending raises AtaNotConfirmedError.
+        Past `deadline` (time.monotonic) nothing is sent. A session with less than
+        `margin` seconds left is renewed first.
+        """
+        lost = AtaNotConfirmedError if change else AtaConnectionError
+        late = f"not sent: the hub wasn't ready within {COMMAND_MAX_AGE:.0f} s"
         plain = "" if request is None else json.dumps(request, separators=(",", ":"))
         creds = self.credentials
         async with self._lock:
-            for attempt in range(2):
-                if self._session_stale():
+            for _ in range(2):
+                if self._session_stale(margin):
                     await self._login()
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise AtaCommandExpiredError(late)
                 stamp = int(time.time() * 1000)
                 data = control_encrypt(creds.control_secret, str(stamp), plain)
                 signed = f"{stamp}:{data}"
@@ -351,39 +580,48 @@ class AtaHub:
                     "phoneSig": hmac_b64(creds.control_secret, signed),
                     "isEncrypted": True,
                 }
+                if change:
+                    change.sent = True
                 try:
                     async with self._http.post(
                         f"{self._base}/{endpoint}",
                         ssl=self._ssl,
                         headers=CONTROL_HEADERS,
                         json=body,
-                        timeout=aiohttp.ClientTimeout(total=15),
+                        # A redirect could repeat a command, or leave the hub.
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(
+                            total=15, connect=10 if left is None else left
+                        ),
                     ) as response:
-                        if response.status == 403 and attempt == 0:
-                            _LOGGER.debug(
-                                "%s: session refused, logging in again", endpoint
-                            )
-                            self._session_id = ""
-                            continue
                         if response.status in (401, 403):
-                            raise AtaAuthError(
-                                f"{endpoint}: the hub refused the session"
-                            )
+                            _LOGGER.debug("%s: session refused", endpoint)
+                            self._session_id = ""
+                            if change:
+                                change.sent = False
+                            continue
                         if response.status != 200:
                             text = await response.text()
-                            raise AtaConnectionError(
+                            raise lost(
                                 f"{endpoint}: HTTP {response.status} {text[:120]}"
                             )
                         reply = await response.json(content_type=None)
-                except TimeoutError as err:
-                    raise AtaConnectionError(f"{endpoint}: timed out") from err
-                except aiohttp.ClientError as err:
-                    raise AtaConnectionError(
-                        f"cannot reach {self.host}: {err}"
-                    ) from err
-                try:
                     messages = json.loads(reply.get("messages") or "[]")
-                except (AttributeError, TypeError, ValueError) as err:
-                    raise AtaConnectionError(f"{endpoint}: unreadable reply") from err
-                return messages if isinstance(messages, list) else []
-        raise AtaAuthError(f"{endpoint}: refused even with a new session")
+                except aiohttp.ConnectionTimeoutError as err:
+                    if deadline is None:
+                        raise AtaConnectionError(f"{endpoint}: timed out") from err
+                    raise AtaCommandExpiredError(late) from err
+                except TimeoutError as err:
+                    raise lost(f"{endpoint}: timed out") from err
+                except aiohttp.ClientConnectorError as err:
+                    raise unreachable(self.host, err) from err
+                except aiohttp.ClientError as err:
+                    raise lost(f"{endpoint}: connection lost: {err}") from err
+                except MALFORMED as err:
+                    raise lost(f"{endpoint}: unreadable reply") from err
+                if not isinstance(messages, list):
+                    return []
+                return [m for m in messages if isinstance(m, dict)]
+        # The login itself worked, so the credentials are good: another client
+        # with the same user, or the hub, ended the new session straight away.
+        raise AtaConnectionError(f"{endpoint}: refused even with a new session")

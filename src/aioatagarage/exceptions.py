@@ -11,6 +11,10 @@ class AtaConnectionError(AtaGarageError):
     """The hub, or the vendor cloud during pairing, could not be reached."""
 
 
+class AtaCertificateError(AtaConnectionError):
+    """The TLS certificate isn't the one pinned at pairing. Nothing was sent."""
+
+
 class AtaAuthError(AtaGarageError):
     """The hub or the cloud refused the credentials."""
 
@@ -30,3 +34,14 @@ class AtaCommandError(AtaGarageError):
         super().__init__(f"hub refused the command ({code}): {message}")
         self.code = code
         self.message = message
+
+
+class AtaCommandExpiredError(AtaGarageError):
+    """The command waited too long for its turn, so it was not sent."""
+
+
+class AtaNotConfirmedError(AtaGarageError):
+    """The command was sent, but the hub never said it was done.
+
+    The door may have moved. Read its state before deciding to send it again.
+    """

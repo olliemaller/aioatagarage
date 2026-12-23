@@ -19,6 +19,9 @@ from .const import (
     REMOTE_LOCKOUT,
 )
 
+MALFORMED = (AttributeError, TypeError, ValueError, OverflowError)
+"""What the parsers here raise for a reply that isn't shaped as expected."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class Credentials:
@@ -38,6 +41,8 @@ class Credentials:
     sdk_phone_password: str = ""
     sdk_secret: str = ""
     user_id: str = ""
+    hub_fingerprint: str = ""
+    """SHA-256 of the hub's certificate. Empty means unchecked."""
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-safe form for storage."""
@@ -244,6 +249,7 @@ def device_id_of(entry: dict[str, Any]) -> str | None:
 def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
     """One element of devices/fetch's `devices` list."""
     device = entry.get("device") or {}
+    position = device.get("position")
     presets: list[Preset] = []
     toggles: dict[str, Toggle] = {}
     pairs = {
@@ -271,7 +277,7 @@ def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
     return DoorStatus(
         device_id=device_id,
         name=str(entry.get("name", "")),
-        position=int(device.get("position", -1)),
+        position=-1 if position is None else int(position),
         rate=float(device.get("rate") or 0),
         percent_supported=True if supported is None else bool(supported),
         presets=tuple(presets),
@@ -308,11 +314,9 @@ def parse_events(messages: list[dict[str, Any]]) -> list[DoorStatus]:
         if message.get("processState") == -1:
             continue
         try:
-            body = json.loads(message.get("data") or "")
-        except (TypeError, ValueError):
+            out.extend(parse_fetch(json.loads(message.get("data") or "")).values())
+        except MALFORMED:
             continue
-        if isinstance(body, dict):
-            out.extend(parse_fetch(body).values())
     return out
 
 
