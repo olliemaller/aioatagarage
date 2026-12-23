@@ -29,6 +29,8 @@
   `AtaConnectionError` instead of `UnicodeError` or `ValueError`.
 - An unreadable hub clock no longer breaks off pairing after the activation code is
   spent.
+- A door rate that isn't a finite number, or a `deviceOrder` that isn't a list, is
+  a malformed reply too.
 
 ## 0.1.0
 

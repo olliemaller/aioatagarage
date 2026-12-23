@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 import json
+import math
 from typing import Any
 
 from .const import (
@@ -19,7 +20,7 @@ from .const import (
     REMOTE_LOCKOUT,
 )
 
-MALFORMED = (AttributeError, TypeError, ValueError, OverflowError)
+MALFORMED = (AttributeError, KeyError, TypeError, ValueError, OverflowError)
 """What the parsers here raise for a reply that isn't shaped as expected."""
 
 
@@ -250,6 +251,9 @@ def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
     """One element of devices/fetch's `devices` list."""
     device = entry.get("device") or {}
     position = device.get("position")
+    rate = float(device.get("rate") or 0)
+    if not math.isfinite(rate):
+        raise ValueError(f"rate is {rate}")
     presets: list[Preset] = []
     toggles: dict[str, Toggle] = {}
     pairs = {
@@ -278,7 +282,7 @@ def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
         device_id=device_id,
         name=str(entry.get("name", "")),
         position=-1 if position is None else int(position),
-        rate=float(device.get("rate") or 0),
+        rate=rate,
         percent_supported=True if supported is None else bool(supported),
         presets=tuple(presets),
         status_messages=_status_texts(entry.get("status")),

@@ -345,6 +345,21 @@ async def test_malformed_replies(hub: AtaHub, fake: FakeHub, reply: str) -> None
         await hub.doors()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"devices": [{"deviceId": "d", "device": {"position": 5, "rate": NaN}}]}',
+        '{"devices": [{"deviceId": "d", "device": {"position": 5, "rate": 1e999}}]}',
+        '{"deviceOrder": {"a": 1}, "devices": [{"device": {}}]}',
+    ],
+)
+async def test_malformed_status(hub: AtaHub, fake: FakeHub, body: str) -> None:
+    message = {"processState": 0, "data": body}
+    fake.replies[FETCH] = json.dumps({"messages": json.dumps([message])})
+    with pytest.raises(AtaConnectionError):
+        await hub.doors()
+
+
 async def test_malformed_event_and_log(hub: AtaHub, fake: FakeHub) -> None:
     fake.queue = [
         fake.done({"devices": [{"deviceId": DOOR_A, "aux": [None]}]}),
