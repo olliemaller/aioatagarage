@@ -134,8 +134,13 @@ class _Change:
     device_id: str
     shows: Callable[[DoorStatus], bool]
     """Whether a door status shows what was asked for."""
+    pulse: bool = False
+    """What was asked for may be over at once, so an earlier status counts too."""
+    sent: bool = False
     waiting: bool = True
     done: bool = False
+    answered: bool = False
+    """The hub's own result came, so no other can follow. A door status isn't one."""
     unclear: bool = False
     """The hub refused something, but maybe another command."""
     refused: AtaCommandError | None = None
@@ -289,27 +294,30 @@ class AtaHub:
         messages = await self._call("app/res/messages", None)
         self._pending.extend(parse_events(messages))
         # A result doesn't say which command it is for, so it only counts as one
-        # command's answer while no other is open. A door status speaks for itself;
-        # the last one wins, as the queue can start with older ones.
-        waiting = [c for c in self._changes if not (c.done or c.refused)]
-        alone = len(waiting) == 1
+        # command's answer while no other can still get one. A door status speaks
+        # for itself; the last one wins, as the queue can start with older ones.
+        alone = len(self._changes) == 1
         latest: dict[str, DoorStatus] = {}
         for message in messages:
             doors = parse_events([message])
             latest.update({door.device_id: door for door in doors})
-            for change in waiting:
+            for change in self._changes:
+                if change.pulse and any(
+                    d.device_id == change.device_id and change.shows(d) for d in doors
+                ):
+                    change.done = True
                 if message.get("processState") == -1:
                     change.unclear = not alone
-                    if alone:
-                        change.refused = _command_error(message)
+                    if alone and not change.answered:
+                        change.answered = True
+                        if not change.done:
+                            change.refused = _command_error(message)
                 elif message.get("processState") == 0 and alone and not doors:
-                    change.done = True
-        for change in waiting:
+                    change.done = change.answered = True
+        for change in self._changes:
             if (door := latest.get(change.device_id)) and change.shows(door):
                 change.done = True
-        self._changes = [
-            c for c in self._changes if c.waiting or not (c.done or c.refused)
-        ]
+        self._changes = [c for c in self._changes if not c.answered]
 
     async def hub_info(self) -> HubInfo | None:
         """Name, firmware, MAC address and Wi-Fi signal."""
@@ -390,6 +398,7 @@ class AtaHub:
             device_id,
             {"action": encode_action(command)},
             shows=partial(_shows, command),
+            pulse=command == AUXILIARY[0],
             urgent=command in (CMD_CLOSE, CMD_STOP),
             deadline=None
             if command in NEVER_EXPIRES
@@ -403,22 +412,24 @@ class AtaHub:
         request: dict[str, Any],
         *,
         shows: Callable[[DoorStatus], bool] = lambda _: False,
+        pulse: bool = False,
         urgent: bool = False,
         deadline: float | None = None,
     ) -> None:
         """Send one change to a door, once, and wait for its result."""
-        change = _Change(device_id, shows)
+        change = _Change(device_id, shows, pulse)
         try:
             messages = await self._call(
                 endpoint,
                 {"deviceId": device_id, **request},
-                changes=True,
+                change=change,
                 margin=0 if urgent else SESSION_MARGIN,
                 deadline=deadline,
             )
-        except AtaNotConfirmedError:
-            change.waiting = False
-            self._changes.append(change)
+        except (AtaNotConfirmedError, asyncio.CancelledError):
+            if change.sent:  # its result can still come
+                change.waiting = False
+                self._changes.append(change)
             raise
         for message in messages:
             if message.get("processState") == -1:
@@ -430,31 +441,40 @@ class AtaHub:
             await self._result(change)
         finally:
             change.waiting = False
-            if change.done or change.refused:
-                self._changes = [c for c in self._changes if c is not change]
 
     async def _result(self, change: _Change) -> None:
         """Return once the change is done; raise if refused or not confirmed."""
         try:
             for _ in range(ASYNC_RESULT_POLLS):
                 await asyncio.sleep(ASYNC_RESULT_DELAY)
-                await self._drain()
-                if change.refused:
-                    raise change.refused
-                if change.done:
+                # Someone else may have read the result from the queue already.
+                if self._settled(change):
                     return
-                if change.unclear:
-                    raise AtaNotConfirmedError(
-                        "sent, but the hub refused this or another command"
-                    )
+                await self._drain()
+                if self._settled(change):
+                    return
             # The hub may stay silent when there was nothing to do.
-            if change.shows(await self.status(change.device_id)):
+            shown = change.shows(await self.status(change.device_id))
+            if self._settled(change) or shown:
                 return
         except (AtaAuthError, AtaConnectionError) as err:
+            if self._settled(change):
+                return
             raise AtaNotConfirmedError(
                 f"sent, but its result couldn't be read: {err}"
             ) from err
         raise AtaNotConfirmedError("sent, but the hub gave no result")
+
+    @staticmethod
+    def _settled(change: _Change) -> bool:
+        """Whether the change is done. Raises if it was refused, or may have been."""
+        if change.refused:
+            raise change.refused
+        if change.unclear and not change.done:
+            raise AtaNotConfirmedError(
+                "sent, but the hub refused this or another command"
+            )
+        return change.done
 
     # ------------------------------------------------------------- transport
 
@@ -526,18 +546,18 @@ class AtaHub:
         endpoint: str,
         request: dict[str, Any] | None,
         *,
-        changes: bool = False,
+        change: _Change | None = None,
         margin: float = 0,
         deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """POST one encrypted, signed request. Renews the session once on 403.
 
         A 403 means the hub did not act on it, so sending it again is safe. With
-        `changes`, any other failure after sending raises AtaNotConfirmedError.
+        a `change`, any other failure after sending raises AtaNotConfirmedError.
         Past `deadline` (time.monotonic) nothing is sent. A session with less than
         `margin` seconds left is renewed first.
         """
-        lost = AtaNotConfirmedError if changes else AtaConnectionError
+        lost = AtaNotConfirmedError if change else AtaConnectionError
         late = f"not sent: the hub wasn't ready within {COMMAND_MAX_AGE:.0f} s"
         plain = "" if request is None else json.dumps(request, separators=(",", ":"))
         creds = self.credentials
@@ -561,6 +581,8 @@ class AtaHub:
                     "phoneSig": hmac_b64(creds.control_secret, signed),
                     "isEncrypted": True,
                 }
+                if change:
+                    change.sent = True
                 try:
                     async with self._http.post(
                         f"{self._base}/{endpoint}",
@@ -576,6 +598,8 @@ class AtaHub:
                         if response.status in (401, 403):
                             _LOGGER.debug("%s: session refused", endpoint)
                             self._session_id = ""
+                            if change:
+                                change.sent = False
                             continue
                         if response.status != 200:
                             text = await response.text()

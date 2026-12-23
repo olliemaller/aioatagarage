@@ -523,3 +523,117 @@ async def test_change_gets_a_session_that_lasts(hub: AtaHub, fake: FakeHub) -> N
     assert fake.sessions == 1
     await hub.open(DOOR_A)
     assert fake.sessions == 2
+
+
+async def outcome(task: asyncio.Task[None]) -> type[Any]:
+    return type((await asyncio.gather(task, return_exceptions=True))[0])
+
+
+@pytest.mark.parametrize("late", [({}, 0), ({"code": 5, "description": "late"}, -1)])
+@pytest.mark.usefixtures("slow_result")
+async def test_late_result_of_a_command_the_status_confirmed(
+    hub: AtaHub, fake: FakeHub, late: tuple[Any, int]
+) -> None:
+    fake.doors = {"devices": [moving(DOOR_A, 20, 10)]}
+    fake.queue = [fake.done(fake.doors)]
+    await hub.open(DOOR_A)
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done(*late)]
+    assert await outcome(stop) is AtaNotConfirmedError
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_own_late_result_frees_the_next_command(
+    hub: AtaHub, fake: FakeHub
+) -> None:
+    fake.action_state = 1
+    fake.doors = {"devices": [moving(DOOR_A, 20, 10)]}
+    fake.queue = [fake.done(fake.doors)]
+    await hub.open(DOOR_A)
+    fake.queue = [fake.done({"code": 5, "description": "late"}, -1)]
+    await hub.events()
+    fake.queue = [fake.done({"code": 5, "description": "Not allowed"}, -1)]
+    with pytest.raises(AtaCommandError, match="Not allowed"):
+        await hub.stop(DOOR_A)
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_auxiliary_pulse(hub: AtaHub, fake: FakeHub) -> None:
+    def aux(command: int) -> dict[str, Any]:
+        entry = door(DOOR_A, "Left", 0, aux=[{"action": {"cmd": command}}])
+        return fake.done({"devices": [entry]})
+
+    fake.action_state = 1
+    on, off = aux(19), aux(18)
+    fake.queue = [on, off]
+    await hub.set_auxiliary(DOOR_A, True)
+    # Only for "on": an older "off" doesn't confirm turning it off.
+    fake.queue = [off, on]
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.set_auxiliary(DOOR_A, False)
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [(({}, 0), type(None)), (({"code": 5}, -1), AtaCommandError)],
+)
+@pytest.mark.usefixtures("slow_result")
+async def test_result_seen_before_the_hub_drops_off(
+    hub: AtaHub, fake: FakeHub, result: tuple[Any, int], expected: type[Any]
+) -> None:
+    (task,) = await start(hub.open(DOOR_A))
+    fake.queue = [fake.done(*result)]
+    await hub.events()
+    fake.lose = MESSAGES
+    assert await outcome(task) is expected
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_late_result_of_a_cancelled_command(hub: AtaHub, fake: FakeHub) -> None:
+    fake.doors = {"devices": [moving(DOOR_A, 20, 10)]}
+    fake.hold = asyncio.Event()
+    (cancelled,) = await start(hub.open(DOOR_A))
+    assert opens(fake) == 1
+    cancelled.cancel()
+    assert await outcome(cancelled) is asyncio.CancelledError
+    fake.hold.set()
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done({})]
+    assert await outcome(stop) is AtaNotConfirmedError
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_command_cancelled_before_it_was_sent(hub: AtaHub, fake: FakeHub) -> None:
+    await hub.connect()
+    fake.action_state = 1
+    async with hub._lock:
+        (cancelled,) = await start(hub.open(DOOR_A))
+        cancelled.cancel()
+        assert await outcome(cancelled) is asyncio.CancelledError
+    assert opens(fake) == 0
+    fake.queue = [fake.done({})]
+    await hub.set_parameter(DOOR_A, "light_time", 5)
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_late_result_of_a_command_whose_answer_was_lost(
+    hub: AtaHub, fake: FakeHub
+) -> None:
+    fake.doors = {"devices": [moving(DOOR_A, 20, 10)]}
+    fake.lose = ACTION
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.open(DOOR_A)
+    fake.lose = None
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done({})]
+    assert await outcome(stop) is AtaNotConfirmedError
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_new_session_forgets_old_commands(hub: AtaHub, fake: FakeHub) -> None:
+    fake.action_state = 1
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.open(DOOR_A)
+    await hub.connect()
+    fake.queue = [fake.done({})]
+    await hub.set_parameter(DOOR_A, "light_time", 5)

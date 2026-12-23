@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 import datetime
 import json
@@ -85,6 +86,8 @@ class FakeHub:
         self.lose: str | None = None
         """A path to drop the connection on, after reading the request."""
         self.redirect: Callable[[web.Request], Awaitable[web.Response]] | None = None
+        self.hold: asyncio.Event | None = None
+        """Commands get no answer until this is set."""
         self.raw: list[str] = []
         """Every path that arrived, answered or not."""
         self.refuse_next = 0
@@ -116,6 +119,8 @@ class FakeHub:
         path = request.match_info["path"]
         body = await request.json()
         self.raw.append(path)
+        if self.hold and path == "app/res/action":
+            await self.hold.wait()
         if path == self.lose:
             assert request.transport is not None
             request.transport.close()
