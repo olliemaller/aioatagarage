@@ -151,6 +151,13 @@ async def test_unreadable_pairing_and_info_replies(
         await fetch_sdk_info(http, server.host, port=server.port or 0)
 
 
+@pytest.mark.parametrize("host", ["192.0.2..1", "x" * 64, "192.0.2.1\0"])
+async def test_impossible_address(host: str) -> None:
+    """A discovery answer can carry any text as its address."""
+    with pytest.raises(AtaConnectionError):
+        await read_hub_identity(host, timeout=1)
+
+
 async def test_hub_swapped_while_pairing(
     server: TestServer,
     http: aiohttp.ClientSession,
