@@ -7,7 +7,8 @@ second. Each hub answers with JSON such as:
      "mode":2,"protocol":"BROADCAST","base":2,"clock":<ms>,"mono":<ms>}
 
 No credentials are needed, and a hub also answers a probe sent to its own
-address.
+address. Nothing proves who sent an answer: compare read_hub_identity() with the
+stored fingerprint before following a hub to a new address.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import socket
 import time
 
 from .const import DISCOVERY_PORT
+from .models import MALFORMED
 
 PROBE = b'{"base":1}'
 BROADCAST = "255.255.255.255"
@@ -39,17 +41,17 @@ def parse_discovery(data: bytes) -> DiscoveredHub | None:
     """A discovery answer, or None for anything else."""
     try:
         body = json.loads(data.decode("utf-8", errors="replace"))
-    except ValueError:
+        if not isinstance(body, dict) or not body.get("bsid") or not body.get("ip"):
+            return None
+        return DiscoveredHub(
+            hub_id=str(body["bsid"]),
+            name=str(body.get("name") or ""),
+            ip=str(body["ip"]),
+            version=str(body.get("version") or ""),
+            mode=int(body.get("mode") or 0),
+        )
+    except MALFORMED:
         return None
-    if not isinstance(body, dict) or not body.get("bsid") or not body.get("ip"):
-        return None
-    return DiscoveredHub(
-        hub_id=str(body["bsid"]),
-        name=str(body.get("name") or ""),
-        ip=str(body["ip"]),
-        version=str(body.get("version") or ""),
-        mode=int(body.get("mode") or 0),
-    )
 
 
 class _Listener(asyncio.DatagramProtocol):

@@ -12,7 +12,10 @@ to a real hub.
 | TCP 8991 | SDK API, HTTPS. `POST /sdk/info` with `{}` answers without pairing |
 | UDP 8453 | Discovery. Send `{"base":1}`, hubs answer with JSON |
 
-The certificate's common name is the hub id (`bsid`).
+The certificate's common name is the hub id (`bsid`). Anyone can make a certificate
+with that name, so the library pins the SHA-256 of the control port's certificate
+when it pairs. The SDK port isn't pinned: whether it shows the same certificate
+hasn't been checked, and what is sent there is already encrypted.
 
 ## Sessions
 
@@ -80,3 +83,13 @@ read them back is known.
    needs this before it accepts the phone.
 5. Authenticate on the SDK port and set the user password.
 6. List the doors.
+
+Step 2 doesn't verify the cloud's TLS certificate, because its chain has been seen
+expired. Someone able to intercept that one request could read the activation code
+and password. To turn verification on, capture first:
+
+- the full chain the server sends (`openssl s_client -showcerts -servername
+  version2.smartdoordevices.com -connect version2.smartdoordevices.com:443`), from
+  two networks and on two dates;
+- whether it verifies against the public CAs now;
+- if not, whether its CA or key stays the same across a renewal, so it can be pinned.

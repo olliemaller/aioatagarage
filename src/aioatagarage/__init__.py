@@ -11,9 +11,12 @@ from .const import CONTROL_PORT, DISCOVERY_PORT, PARAMETER_FIELDS, SDK_PORT
 from .discovery import DiscoveredHub, discover, find
 from .exceptions import (
     AtaAuthError,
+    AtaCertificateError,
     AtaCommandError,
+    AtaCommandExpiredError,
     AtaConnectionError,
     AtaGarageError,
+    AtaNotConfirmedError,
     AtaPairingError,
 )
 from .models import (
@@ -27,7 +30,7 @@ from .models import (
     Toggle,
 )
 from .pairing import pair
-from .transport import hub_ssl_context, read_hub_id
+from .transport import HubIdentity, hub_ssl_context, read_hub_id, read_hub_identity
 
 __version__ = "0.1.0"
 
@@ -38,15 +41,19 @@ __all__ = [
     "SDK_PORT",
     "Activity",
     "AtaAuthError",
+    "AtaCertificateError",
     "AtaCommandError",
+    "AtaCommandExpiredError",
     "AtaConnectionError",
     "AtaGarageError",
     "AtaHub",
+    "AtaNotConfirmedError",
     "AtaPairingError",
     "Credentials",
     "DiscoveredHub",
     "DoorState",
     "DoorStatus",
+    "HubIdentity",
     "HubInfo",
     "Preset",
     "SdkInfo",
@@ -58,4 +65,5 @@ __all__ = [
     "hub_ssl_context",
     "pair",
     "read_hub_id",
+    "read_hub_identity",
 ]

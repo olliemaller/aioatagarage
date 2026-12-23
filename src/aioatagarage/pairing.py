@@ -5,7 +5,7 @@ Share). The app shows a one-time activation code and the user's password.
 
 Steps, in the order the hub needs them:
 
-1. Read the hub ID from its TLS certificate.
+1. Read the hub ID from its TLS certificate, and pin that certificate.
 2. Redeem the code and password at the SmartDoorDevices cloud
    (`app/remoteregister`). It returns phoneId, phonePassword, the control
    secret and userId. This is the only cloud call this library ever makes.
@@ -51,12 +51,13 @@ from .crypto import (
 )
 from .exceptions import (
     AtaAuthError,
+    AtaCertificateError,
     AtaConnectionError,
     AtaGarageError,
     AtaPairingError,
 )
 from .models import Credentials
-from .transport import hub_ssl_context, read_hub_id
+from .transport import hub_ssl_context, read_hub_identity, unreachable
 
 _P256_SPKI_HEADER = bytes.fromhex(
     "3059301306072a8648ce3d020106082a8648ce3d030107034200"
@@ -177,12 +178,14 @@ class _Pairer:
         http: aiohttp.ClientSession,
         host: str,
         ssl_context: ssl.SSLContext,
+        sdk_ssl_context: ssl.SSLContext,
         client_name: str,
         cloud_url: str,
     ) -> None:
         self.http = http
         self.host = host
         self.ssl = ssl_context
+        self.sdk_ssl = sdk_ssl_context
         self.client_name = client_name
         self.cloud_url = cloud_url.rstrip("/")
         self.hub_id = ""
@@ -204,11 +207,14 @@ class _Pairer:
         except TimeoutError as err:
             raise AtaConnectionError(f"timed out calling {url}") from err
         except aiohttp.ClientError as err:
-            raise AtaConnectionError(f"cannot reach {url}: {err}") from err
+            raise unreachable(url, err) from err
+        except ValueError as err:
+            raise AtaConnectionError(f"unreadable reply from {url}") from err
 
     async def redeem(self, code: str, password: str) -> tuple[str, str, str]:
-        # The cloud's certificate chain has been seen expired; the one-time
-        # code is what proves the request, so verification is off here.
+        # The cloud's certificate chain has been seen expired, so verification
+        # is off: someone on the path could read this code and password.
+        # shortcut: unverified until its real chain is known, see docs/protocol.md.
         status, reply = await self.post(
             f"{self.cloud_url}/app/remoteregister",
             ssl_arg=False,
@@ -225,7 +231,11 @@ class _Pairer:
             raise AtaAuthError(
                 f"the activation code or password was refused (HTTP {status})"
             )
-        if status != 200 or not isinstance(reply, dict) or "phoneId" not in reply:
+        if (
+            status != 200
+            or not isinstance(reply, dict)
+            or not reply.keys() >= {"phoneId", "phonePassword"}
+        ):
             raise AtaPairingError(
                 f"cloud registration failed: HTTP {status} {str(reply)[:120]}"
             )
@@ -324,7 +334,7 @@ class _Pairer:
         try:
             status, reply = await self.post(
                 self.url(SDK_PORT, "sdk/info"),
-                ssl_arg=self.ssl,
+                ssl_arg=self.sdk_ssl,
                 timeout=10,
                 headers=SDK_HEADERS,
                 data="",
@@ -358,7 +368,7 @@ class _Pairer:
             try:
                 status, reply = await self.post(
                     self.url(SDK_PORT, "sdk/message"),
-                    ssl_arg=self.ssl,
+                    ssl_arg=self.sdk_ssl,
                     timeout=15,
                     headers=SDK_HEADERS,
                     json={
@@ -391,15 +401,29 @@ async def pair(
     client_name: str = DEFAULT_CLIENT_NAME,
     ssl_context: ssl.SSLContext | None = None,
     cloud_url: str = CLOUD_URL,
+    hub_fingerprint: str = "",
 ) -> Credentials:
     """Pair with the hub at `host` and return credentials to store.
+
+    The certificate the hub shows now is pinned in the credentials. When pairing
+    again, pass the stored `hub_fingerprint`: a hub showing another certificate
+    raises AtaCertificateError before anything is sent.
 
     The activation code works once. If pairing fails after the cloud step,
     make a new code in the app before trying again.
     """
-    ctx = ssl_context or hub_ssl_context()
-    pairer = _Pairer(session, host, ctx, client_name, cloud_url)
-    pairer.hub_id = await read_hub_id(host)
+    identity = await read_hub_identity(host, CONTROL_PORT)
+    if hub_fingerprint not in ("", identity.fingerprint):
+        raise AtaCertificateError(
+            f"{host} shows a different certificate from the one pinned at pairing"
+        )
+    ctx = ssl_context or hub_ssl_context(identity.fingerprint)
+    # The SDK port isn't pinned: it may not share the control port's certificate,
+    # and what goes there is encrypted with a secret agreed over the pinned port.
+    pairer = _Pairer(
+        session, host, ctx, ssl_context or hub_ssl_context(), client_name, cloud_url
+    )
+    pairer.hub_id = identity.hub_id
 
     phone_password, control_secret, user_id = await pairer.redeem(
         activation_code.strip(), password
@@ -452,11 +476,14 @@ async def pair(
         sdk_phone_password=sdk_password,
         sdk_secret=sdk_secret,
         user_id=user_id,
+        hub_fingerprint=identity.fingerprint,
     )
     # The control API lists every door; the SDK text is partly garbled, so
     # it only fills in if the control API can't answer.
     try:
-        listed = await AtaHub(host, credentials, session, ssl_context=ctx).device_ids()
+        listed = await AtaHub(
+            host, credentials, session, ssl_context=ctx, port=CONTROL_PORT
+        ).device_ids()
     except AtaGarageError:
         listed = ()
     doors = listed or doors

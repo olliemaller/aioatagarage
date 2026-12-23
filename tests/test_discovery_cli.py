@@ -19,6 +19,7 @@ def test_parse_discovery() -> None:
     assert hub.hub_id == "hub1"
     assert parse_discovery(b"nope") is None
     assert parse_discovery(b'{"bsid":"x"}') is None
+    assert parse_discovery(b'{"bsid":"x","ip":"192.0.2.1","mode":"y"}') is None
 
 
 class _Responder(asyncio.DatagramProtocol):
