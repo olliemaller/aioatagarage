@@ -100,9 +100,14 @@ asked for. The hub doesn't say which command a result belongs to, so there are
 limits: any movement of the door confirms a preset, and any movement towards it a set
 position, even one that began just before the command. A status showing the auxiliary
 output on confirms turning it on, even one from just before. `set_parameter` can't be
-checked against the door's status, so one sent soon after another command may stay
-unconfirmed. Two errors need
-care, because nothing is sent again for you:
+checked against the door's status.
+
+For up to a few minutes after another command (until the next login), a result may not
+be told apart from the earlier command's. In that time `set_parameter` may stay
+unconfirmed, and a refusal may raise `AtaNotConfirmedError` instead of
+`AtaCommandError`.
+
+Two errors need care, because nothing is sent again for you:
 
 - `AtaCommandExpiredError`: the hub wasn't ready within 10 seconds, so the command
   was **not** sent. Close, stop, light and lockout commands never expire.

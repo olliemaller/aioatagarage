@@ -637,3 +637,73 @@ async def test_new_session_forgets_old_commands(hub: AtaHub, fake: FakeHub) -> N
     await hub.connect()
     fake.queue = [fake.done({})]
     await hub.set_parameter(DOOR_A, "light_time", 5)
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_refusal_beats_an_old_status(hub: AtaHub, fake: FakeHub) -> None:
+    fake.action_state = 1
+    on = door(DOOR_A, "Left", 0, aux=[{"action": {"cmd": 19}}])
+    fake.queue = [
+        fake.done({"devices": [on]}),
+        fake.done({"code": 5, "description": "locked"}, -1),
+    ]
+    with pytest.raises(AtaCommandError, match="locked"):
+        await hub.set_auxiliary(DOOR_A, True)
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_refusal_beats_a_status_read_by_someone_else(
+    hub: AtaHub, fake: FakeHub
+) -> None:
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done({"devices": [door(DOOR_A, "Left", 0)]})]
+    await hub.events()
+    fake.queue = [
+        fake.done({"devices": [moving(DOOR_A, 20, 10)]}),
+        fake.done({"code": 5, "description": "locked"}, -1),
+    ]
+    await hub.events()
+    assert await outcome(stop) is AtaCommandError
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_refusal_during_the_final_status_read(
+    hub: AtaHub, fake: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.action_state = 1
+    status = hub.status
+
+    async def refused_meanwhile(device_id: str) -> Any:
+        fake.queue = [fake.done({"code": 5, "description": "locked"}, -1)]
+        await hub.events()
+        return await status(device_id)
+
+    monkeypatch.setattr(hub, "status", refused_meanwhile)
+    with pytest.raises(AtaCommandError, match="locked"):
+        await hub.open(DOOR_B)  # its status shows open
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_command_cancelled_after_a_403_was_not_sent(
+    hub: AtaHub, fake: FakeHub
+) -> None:
+    fake.action_state = 1
+    await hub.connect()
+    fake.refuse_next = 1
+    pause = {"userAccess": {"nextAccess": int(time.time() * 1000) + 5000}}
+    fake.session_reply = {"sessionId": "s", "sessionSecret": "sess", "data": pause}
+    (cancelled,) = await start(hub.open(DOOR_A))
+    assert len(fake.connects) == 2  # waiting in the new login
+    cancelled.cancel()
+    assert await outcome(cancelled) is asyncio.CancelledError
+    assert opens(fake) == 1
+    fake.queue = [fake.done({})]
+    await hub.set_parameter(DOOR_A, "light_time", 5)
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_new_login_keeps_waiting_commands(hub: AtaHub, fake: FakeHub) -> None:
+    (task,) = await start(hub.set_parameter(DOOR_A, "light_time", 5))
+    await hub.connect()
+    fake.queue = [fake.done({})]
+    await task

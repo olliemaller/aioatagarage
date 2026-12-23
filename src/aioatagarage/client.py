@@ -310,8 +310,7 @@ class AtaHub:
                     change.unclear = not alone
                     if alone and not change.answered:
                         change.answered = True
-                        if not change.done:
-                            change.refused = _command_error(message)
+                        change.refused = _command_error(message)
                 elif message.get("processState") == 0 and alone and not doors:
                     change.done = change.answered = True
         for change in self._changes:
