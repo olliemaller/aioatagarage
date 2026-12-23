@@ -296,18 +296,25 @@ def parse_fetch(body: dict[str, Any]) -> dict[str, DoorStatus]:
     """Every door in a devices/fetch document, keyed by device ID.
 
     The hub returns all doors even when asked for one, so callers pick theirs
-    by ID (taking the first entry is wrong on two-door hubs).
+    by ID (taking the first entry is wrong on two-door hubs). Raises one of
+    MALFORMED if a door can't be read or told apart.
     """
-    order = body.get("deviceOrder") or []
+    order = body.get("deviceOrder")
+    if order is None:
+        order = []
+    elif not isinstance(order, list):
+        raise TypeError("deviceOrder is not a list")
     doors: dict[str, DoorStatus] = {}
     for index, entry in enumerate(body.get("devices") or []):
         if not isinstance(entry, dict):
-            continue
-        device_id = device_id_of(entry) or (
-            str(order[index]) if index < len(order) else None
-        )
-        if device_id:
-            doors[device_id] = parse_door(device_id, entry)
+            if 0 < len(order) <= index:
+                continue  # after the last door
+            raise TypeError(f"door {index} is not an object")
+        listed = order[index] if index < len(order) else None
+        device_id = device_id_of(entry) or (str(listed) if listed else None)
+        if not device_id:
+            raise ValueError(f"door {index} has no ID")
+        doors[device_id] = parse_door(device_id, entry)
     return doors
 
 

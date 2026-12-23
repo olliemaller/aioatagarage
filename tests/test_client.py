@@ -351,6 +351,12 @@ async def test_malformed_replies(hub: AtaHub, fake: FakeHub, reply: str) -> None
         '{"devices": [{"deviceId": "d", "device": {"position": 5, "rate": NaN}}]}',
         '{"devices": [{"deviceId": "d", "device": {"position": 5, "rate": 1e999}}]}',
         '{"deviceOrder": {"a": 1}, "devices": [{"device": {}}]}',
+        '{"deviceOrder": "abc", "devices": [{"device": {"position": 0}}]}',
+        '{"deviceOrder": "", "devices": []}',
+        '{"deviceOrder": [null], "devices": [{"device": {"position": 0}}]}',
+        '{"devices": [null]}',
+        '{"deviceOrder": ["a", "b"], "devices": [{"deviceId": "a"}, null]}',
+        '{"devices": [{"device": {"position": 0}}]}',
     ],
 )
 async def test_malformed_status(hub: AtaHub, fake: FakeHub, body: str) -> None:
