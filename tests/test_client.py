@@ -201,6 +201,49 @@ async def test_pending_without_result(hub: AtaHub, fake: FakeHub) -> None:
     assert [e.device_id for e in await hub.events()] == [DOOR_B]
 
 
+UNREADABLE = {
+    "listed door lost": '{"deviceOrder": ["a", "b"], "devices": [%s, null]}',
+    "door without ID": '{"devices": [%s, {"device": {}}]}',
+    "rate is NaN": '{"devices": [%s, {"deviceId": "b", "device": {"rate": NaN}}]}',
+    "rate is infinite": '{"devices": [%s, {"deviceId": 1, "device": {"rate": 1e999}}]}',
+    "cut short": '{"devices": [%s, {"dev',
+    "no doors": '{"devices": []}',
+}
+
+
+@pytest.mark.usefixtures("no_delay")
+@pytest.mark.parametrize("body", UNREADABLE.values(), ids=UNREADABLE)
+@pytest.mark.parametrize(
+    ("command", "before", "now"),
+    [
+        ("open", moving(DOOR_A, 50, 5), door(DOOR_A, "Left", 0)),
+        ("close", moving(DOOR_A, 50, -5), door(DOOR_A, "Left", 100)),
+        ("stop", door(DOOR_A, "Left", 50), moving(DOOR_A, 60, 5)),
+    ],
+)
+async def test_unreadable_status_is_no_result(
+    hub: AtaHub,
+    fake: FakeHub,
+    command: str,
+    before: dict[str, Any],
+    now: dict[str, Any],
+    body: str,
+) -> None:
+    fake.action_state = 1
+    fake.doors = {"devices": [now]}
+    status = {
+        "processState": 0,
+        "data": body.replace("%s", json.dumps(now)),
+    }
+    fake.queue = [status]
+    with pytest.raises(AtaNotConfirmedError):
+        await getattr(hub, command)(DOOR_A)
+    # Nor does an older status count, when a newer one can't be read.
+    fake.queue = [fake.done({"devices": [before]}), status]
+    with pytest.raises(AtaNotConfirmedError):
+        await getattr(hub, command)(DOOR_A)
+
+
 @pytest.mark.usefixtures("no_delay")
 async def test_parameter_waits_for_its_result(hub: AtaHub, fake: FakeHub) -> None:
     fake.action_state = 1
