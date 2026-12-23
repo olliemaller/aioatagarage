@@ -151,6 +151,25 @@ async def test_unreadable_pairing_and_info_replies(
         await fetch_sdk_info(http, server.host, port=server.port or 0)
 
 
+async def test_pairing_survives_an_unreadable_hub_clock(
+    server: TestServer,
+    http: aiohttp.ClientSession,
+    cloud: tuple[str, list[Any]],
+    fake: FakeHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one-time code is already spent when the hub's clock is read."""
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    monkeypatch.setattr(pairing, "SDK_PORT", server.port)
+    fake.replies = {
+        "app/v3migrate": "{}",
+        "sdk/info": '{"mono": "x"}',
+        "sdk/message": "{}",
+    }
+    creds = await pair(http, server.host, "code", "user-pass", cloud_url=cloud[0])
+    assert creds.devices == (DOOR_A, DOOR_B)
+
+
 @pytest.mark.parametrize("host", ["192.0.2..1", "x" * 64, "192.0.2.1\0"])
 async def test_impossible_address(host: str) -> None:
     """A discovery answer can carry any text as its address."""

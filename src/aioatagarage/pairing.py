@@ -56,7 +56,7 @@ from .exceptions import (
     AtaGarageError,
     AtaPairingError,
 )
-from .models import Credentials
+from .models import MALFORMED, Credentials
 from .transport import hub_ssl_context, read_hub_identity, unreachable
 
 _P256_SPKI_HEADER = bytes.fromhex(
@@ -346,14 +346,10 @@ class _Pairer:
                 headers=SDK_HEADERS,
                 data="",
             )
-        except AtaConnectionError:
-            return int(time.time() * 1000)
-        if (
-            status == 200
-            and isinstance(reply, dict)
-            and int(reply.get("mono") or 0) > 0
-        ):
-            return int(reply["mono"])
+            if status == 200 and (mono := int(reply.get("mono") or 0)) > 0:
+                return mono
+        except (AtaConnectionError, *MALFORMED):
+            pass
         return int(time.time() * 1000)
 
     async def sdk(

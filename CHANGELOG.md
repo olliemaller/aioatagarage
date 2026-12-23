@@ -27,6 +27,8 @@
   reads as unknown, instead of raising `TypeError` and the like.
 - An address that can't be a host name, typed or in a discovery answer, raises
   `AtaConnectionError` instead of `UnicodeError` or `ValueError`.
+- An unreadable hub clock no longer breaks off pairing after the activation code is
+  spent.
 
 ## 0.1.0
 
