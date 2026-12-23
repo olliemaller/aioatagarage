@@ -78,7 +78,7 @@ def _hub_identity_blocking(host: str, port: int, timeout: float) -> HubIdentity:
             hub_ssl_context().wrap_socket(raw) as tls,
         ):
             der = tls.getpeercert(binary_form=True)
-    except OSError as err:
+    except (OSError, ValueError) as err:  # ValueError: not a usable host name
         raise AtaConnectionError(f"cannot connect to {host}:{port}: {err}") from err
     if not der:
         raise AtaConnectionError(f"{host}:{port} sent no certificate")

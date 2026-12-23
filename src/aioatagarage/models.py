@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 import json
+import math
 from typing import Any
 
 from .const import (
@@ -19,7 +20,7 @@ from .const import (
     REMOTE_LOCKOUT,
 )
 
-MALFORMED = (AttributeError, TypeError, ValueError, OverflowError)
+MALFORMED = (AttributeError, KeyError, TypeError, ValueError, OverflowError)
 """What the parsers here raise for a reply that isn't shaped as expected."""
 
 
@@ -250,6 +251,9 @@ def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
     """One element of devices/fetch's `devices` list."""
     device = entry.get("device") or {}
     position = device.get("position")
+    rate = float(device.get("rate") or 0)
+    if not math.isfinite(rate):
+        raise ValueError(f"rate is {rate}")
     presets: list[Preset] = []
     toggles: dict[str, Toggle] = {}
     pairs = {
@@ -278,7 +282,7 @@ def parse_door(device_id: str, entry: dict[str, Any]) -> DoorStatus:
         device_id=device_id,
         name=str(entry.get("name", "")),
         position=-1 if position is None else int(position),
-        rate=float(device.get("rate") or 0),
+        rate=rate,
         percent_supported=True if supported is None else bool(supported),
         presets=tuple(presets),
         status_messages=_status_texts(entry.get("status")),
@@ -292,18 +296,28 @@ def parse_fetch(body: dict[str, Any]) -> dict[str, DoorStatus]:
     """Every door in a devices/fetch document, keyed by device ID.
 
     The hub returns all doors even when asked for one, so callers pick theirs
-    by ID (taking the first entry is wrong on two-door hubs).
+    by ID (taking the first entry is wrong on two-door hubs). Raises one of
+    MALFORMED if a door can't be read or told apart.
     """
-    order = body.get("deviceOrder") or []
+    order = body.get("deviceOrder")
+    if order is None:
+        order = []
+    elif not isinstance(order, list):
+        raise TypeError("deviceOrder is not a list")
     doors: dict[str, DoorStatus] = {}
-    for index, entry in enumerate(body.get("devices") or []):
+    entries = body.get("devices") or []
+    for index, entry in enumerate(entries):
+        listed = order[index] if index < len(order) else None
         if not isinstance(entry, dict):
-            continue
-        device_id = device_id_of(entry) or (
-            str(order[index]) if index < len(order) else None
-        )
-        if device_id:
-            doors[device_id] = parse_door(device_id, entry)
+            if listed:
+                raise TypeError(f"door {listed} is not an object")
+            continue  # an empty slot
+        device_id = device_id_of(entry) or (str(listed) if listed else None)
+        if not device_id:
+            raise ValueError(f"door {index} has no ID")
+        doors[device_id] = parse_door(device_id, entry)
+    if entries and not order and not doors:
+        raise ValueError("no door can be read")
     return doors
 
 

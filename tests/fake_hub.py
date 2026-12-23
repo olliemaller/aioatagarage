@@ -117,7 +117,7 @@ class FakeHub:
         if self.redirect:
             return await self.redirect(request)
         path = request.match_info["path"]
-        body = await request.json()
+        body = await request.json() if request.can_read_body else {}
         self.raw.append(path)
         if self.hold and path == "app/res/action":
             await self.hold.wait()

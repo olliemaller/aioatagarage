@@ -25,6 +25,15 @@
   `AtaConnectionError`. `AtaAuthError` means the hub refused the credentials.
 - Malformed replies raise `AtaConnectionError`, and an unknown (null) position
   reads as unknown, instead of raising `TypeError` and the like.
+- An address that can't be a host name, typed or in a discovery answer, raises
+  `AtaConnectionError` instead of `UnicodeError` or `ValueError`.
+- An unreadable hub clock no longer breaks off pairing after the activation code is
+  spent.
+- A door rate that isn't a finite number, a `deviceOrder` that isn't a list, or a
+  door that can't be read or has no ID, is a malformed reply too. Before, such a
+  door could be left out, or show up as an extra one. An empty slot in the list
+  isn't a door.
+- A door status that can't be read no longer passes for the result of a command.
 
 ## 0.1.0
 

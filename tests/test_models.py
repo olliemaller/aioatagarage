@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -47,6 +48,19 @@ def test_fetch_uses_device_order_when_no_id() -> None:
     }
     doors = parse_fetch(body)
     assert doors["x2"].name == "Two"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"deviceOrder": ["a", None], "devices": [{"deviceId": "a"}, None]},
+        {"deviceOrder": ["a", ""], "devices": [{"deviceId": "a"}, None]},
+        {"deviceOrder": [None, "a"], "devices": [None, {"device": {}}]},
+        {"devices": [{"deviceId": "a"}, None]},
+    ],
+)
+def test_empty_slots_are_no_doors(body: dict[str, Any]) -> None:
+    assert list(parse_fetch(body)) == ["a"]
 
 
 def test_status_messages_and_alerts() -> None:

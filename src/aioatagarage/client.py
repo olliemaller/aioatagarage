@@ -301,6 +301,10 @@ class AtaHub:
         for message in messages:
             doors = parse_events([message])
             latest.update({door.device_id: door for door in doors})
+            # As text, because a door status that can't be read isn't a result either.
+            is_status = "devices" in str(message.get("data"))
+            if is_status and not doors:
+                latest.clear()  # it may be newer than what those show
             for change in self._changes:
                 if change.pulse and any(
                     d.device_id == change.device_id and change.shows(d) for d in doors
@@ -311,7 +315,7 @@ class AtaHub:
                     if alone and not change.answered:
                         change.answered = True
                         change.refused = _command_error(message)
-                elif message.get("processState") == 0 and alone and not doors:
+                elif message.get("processState") == 0 and alone and not is_status:
                     change.done = change.answered = True
         for change in self._changes:
             if (door := latest.get(change.device_id)) and change.shows(door):
