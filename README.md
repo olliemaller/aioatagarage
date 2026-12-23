@@ -105,7 +105,8 @@ checked against the door's status.
 For up to a few minutes after another command (until the next login), a result may not
 be told apart from the earlier command's. In that time `set_parameter` may stay
 unconfirmed, and a refusal may raise `AtaNotConfirmedError` instead of
-`AtaCommandError`.
+`AtaCommandError`, even for a command that worked if it was the other one that was
+refused.
 
 Two errors need care, because nothing is sent again for you:
 

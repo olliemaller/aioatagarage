@@ -707,3 +707,36 @@ async def test_new_login_keeps_waiting_commands(hub: AtaHub, fake: FakeHub) -> N
     await hub.connect()
     fake.queue = [fake.done({})]
     await task
+
+
+@pytest.fixture
+async def open_listed(hub: AtaHub, fake: FakeHub, slow_result: None) -> None:
+    """Open was confirmed by the door's status, so its own result can still come."""
+    fake.queue = [fake.done({"devices": [moving(DOOR_A, 20, 10)]})]
+    await hub.open(DOOR_A)
+
+
+@pytest.mark.usefixtures("open_listed")
+async def test_unclear_refusal_beats_a_status_read_before(
+    hub: AtaHub, fake: FakeHub
+) -> None:
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done({"devices": [moving(DOOR_A, 20, 0)]})]
+    await hub.events()
+    fake.queue = [
+        fake.done({"devices": [moving(DOOR_A, 20, 10)]}),
+        fake.done({"code": 5, "description": "locked"}, -1),
+    ]
+    await hub.events()
+    assert await outcome(stop) is AtaNotConfirmedError
+
+
+@pytest.mark.usefixtures("open_listed")
+async def test_unclear_refusal_beats_an_old_status(hub: AtaHub, fake: FakeHub) -> None:
+    on = door(DOOR_A, "Left", 0, aux=[{"action": {"cmd": 19}}])
+    fake.queue = [
+        fake.done({"devices": [on]}),
+        fake.done({"code": 5, "description": "locked"}, -1),
+    ]
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.set_auxiliary(DOOR_A, True)

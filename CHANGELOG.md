@@ -12,7 +12,7 @@
   instead of returning as if they had worked. They are never sent again on their
   own.
 - A refusal is only blamed on a command when it can't be about another one. If it
-  can, the commands raise `AtaNotConfirmedError`.
+  can, the commands raise `AtaNotConfirmedError`, whatever the door's status shows.
 - A command that can't be sent within 10 seconds raises `AtaCommandExpiredError`
   and is not sent. Close, stop, light and lockout commands have no limit.
 - Redirects are not followed, so credentials stay with the hub and a command can't

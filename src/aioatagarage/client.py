@@ -469,7 +469,7 @@ class AtaHub:
         """Whether the change is done. Raises if it was refused, or may have been."""
         if change.refused:
             raise change.refused
-        if change.unclear and not change.done:
+        if change.unclear:
             raise AtaNotConfirmedError(
                 "sent, but the hub refused this or another command"
             )
