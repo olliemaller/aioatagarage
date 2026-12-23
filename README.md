@@ -95,8 +95,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-A command returns once the hub reports it done. Two errors need care, because
-nothing is sent again for you:
+A command returns once the hub reports it done or the door's status shows what you
+asked for. The hub doesn't say which command a result belongs to, so there are
+limits: any movement of the door confirms a preset, even one that began just before
+it, and `set_parameter` can't be checked against the door's status. Two errors need
+care, because nothing is sent again for you:
 
 - `AtaCommandExpiredError`: the hub wasn't ready within 10 seconds, so the command
   was **not** sent. Close, stop, light and lockout commands never expire.

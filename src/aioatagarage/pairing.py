@@ -199,7 +199,11 @@ class _Pairer:
     ) -> tuple[int, Any]:
         try:
             async with self.http.post(
-                url, ssl=ssl_arg, timeout=aiohttp.ClientTimeout(total=timeout), **kwargs
+                url,
+                ssl=ssl_arg,
+                allow_redirects=False,  # the request holds passwords
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                **kwargs,
             ) as response:
                 if response.status != 200:
                     return response.status, await response.text()
@@ -231,18 +235,21 @@ class _Pairer:
             raise AtaAuthError(
                 f"the activation code or password was refused (HTTP {status})"
             )
-        if (
-            status != 200
-            or not isinstance(reply, dict)
-            or not reply.keys() >= {"phoneId", "phonePassword"}
-        ):
+        if status != 200 or not isinstance(reply, dict):
             raise AtaPairingError(
                 f"cloud registration failed: HTTP {status} {str(reply)[:120]}"
             )
+        # Names only: the rest of the reply is secret.
+        if missing := [
+            key
+            for key in ("phoneId", "phonePassword", "phoneSecret")
+            if not reply.get(key)
+        ]:
+            raise AtaPairingError(f"the cloud's reply has no {', '.join(missing)}")
         self.phone_id = str(reply["phoneId"])
         return (
             str(reply["phonePassword"]),
-            str(reply.get("phoneSecret") or ""),
+            str(reply["phoneSecret"]),
             str(reply.get("userId") or ""),
         )
 

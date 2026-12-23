@@ -16,7 +16,9 @@ from aioatagarage import (
     AtaCertificateError,
     AtaConnectionError,
     AtaHub,
+    AtaPairingError,
     Credentials,
+    HubIdentity,
     fetch_sdk_info,
     pair,
     pairing,
@@ -79,14 +81,19 @@ async def test_aiohttp_fingerprint_cannot_reach_the_hub(
 
 
 @pytest.fixture
-async def cloud() -> AsyncIterator[tuple[str, list[Any]]]:
+def cloud_reply() -> dict[str, str]:
+    return {"phoneId": "phone", "phonePassword": "phone-pass", "phoneSecret": SECRET}
+
+
+@pytest.fixture
+async def cloud(cloud_reply: dict[str, str]) -> AsyncIterator[tuple[str, list[Any]]]:
     seen: list[Any] = []
 
     async def register(request: web.Request) -> web.Response:
         seen.append(await request.json())
-        return web.json_response(
-            {"phoneId": "phone", "phonePassword": "phone-pass", "phoneSecret": SECRET}
-        )
+        if request.query:
+            return web.Response(status=308, headers={"Location": "/app/remoteregister"})
+        return web.json_response(cloud_reply)
 
     app = web.Application()
     app.router.add_post("/app/remoteregister", register)
@@ -142,3 +149,51 @@ async def test_unreadable_pairing_and_info_replies(
     fake.replies = {"sdk/info": '{"bsid": "b", "version": "x"}'}
     with pytest.raises(AtaConnectionError):
         await fetch_sdk_info(http, server.host, port=server.port or 0)
+
+
+async def test_hub_swapped_while_pairing(
+    server: TestServer,
+    http: aiohttp.ClientSession,
+    cloud: tuple[str, list[Any]],
+    fake: FakeHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The certificate read first is the only one the new pairing is sent to."""
+
+    async def earlier(host: str, port: int) -> HubIdentity:
+        return HubIdentity(hub_id=HUB_ID, fingerprint="0" * 64)
+
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    monkeypatch.setattr(pairing, "read_hub_identity", earlier)
+    with pytest.raises(AtaCertificateError):
+        await pair(http, server.host, "code", "user-pass", cloud_url=cloud[0])
+    assert fake.connects == []
+
+
+async def test_pairing_without_a_phone_secret(
+    server: TestServer,
+    http: aiohttp.ClientSession,
+    cloud: tuple[str, list[Any]],
+    cloud_reply: dict[str, str],
+    fake: FakeHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    del cloud_reply["phoneSecret"]
+    with pytest.raises(AtaPairingError, match="phoneSecret") as raised:
+        await pair(http, server.host, "code", "user-pass", cloud_url=cloud[0])
+    assert "phone-pass" not in str(raised.value)
+    assert fake.connects == fake.raw == []
+
+
+async def test_pairing_does_not_follow_redirects(
+    http: aiohttp.ClientSession, cloud: tuple[str, list[Any]]
+) -> None:
+    url, seen = cloud
+    context = pairing.hub_ssl_context()
+    pairer = pairing._Pairer(http, "192.0.2.1", context, context, "x", url)
+    status, _ = await pairer.post(
+        f"{url}/app/remoteregister?moved=1", ssl_arg=False, timeout=5, json={}
+    )
+    assert status == 308
+    assert len(seen) == 1

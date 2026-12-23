@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 import datetime
 import json
 from pathlib import Path
@@ -83,6 +84,7 @@ class FakeHub:
         """Raw answers by path, in place of the normal ones."""
         self.lose: str | None = None
         """A path to drop the connection on, after reading the request."""
+        self.redirect: Callable[[web.Request], Awaitable[web.Response]] | None = None
         self.raw: list[str] = []
         """Every path that arrived, answered or not."""
         self.refuse_next = 0
@@ -95,6 +97,8 @@ class FakeHub:
         self.action_error: dict[str, Any] | None = None
 
     async def connect(self, request: web.Request) -> web.Response:
+        if self.redirect:
+            return await self.redirect(request)
         body = await request.json()
         self.connects.append(body)
         if self.session_reply is not None:
@@ -107,6 +111,8 @@ class FakeHub:
         )
 
     async def call(self, request: web.Request) -> web.Response:
+        if self.redirect:
+            return await self.redirect(request)
         path = request.match_info["path"]
         body = await request.json()
         self.raw.append(path)

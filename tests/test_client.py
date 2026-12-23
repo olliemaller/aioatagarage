@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 import aiohttp
+from aiohttp import web
 import pytest
 
 from aioatagarage import (
@@ -173,6 +174,10 @@ def no_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(client_module, "ASYNC_RESULT_DELAY", 0)
 
 
+def moving(device_id: str, position: int, rate: float) -> dict[str, Any]:
+    return door(device_id, "x", 0, device={"position": position, "rate": rate})
+
+
 def opens(fake: FakeHub) -> int:
     return fake.raw.count(ACTION)
 
@@ -302,7 +307,7 @@ async def test_events_older_than_a_full_read_are_dropped(
     hub: AtaHub, fake: FakeHub
 ) -> None:
     fake.action_state = 1
-    fake.queue = [fake.done({"devices": [door(DOOR_A, "Left", 20)]})]
+    fake.queue = [fake.done({"devices": [moving(DOOR_A, 20, 10)]})]
     await hub.open(DOOR_A)
     fake.doors = {"devices": [door(DOOR_A, "Left", 100)]}
     assert (await hub.doors())[DOOR_A].position == 100
@@ -355,3 +360,166 @@ async def test_malformed_event_and_log(hub: AtaHub, fake: FakeHub) -> None:
 async def test_unknown_position(hub: AtaHub, fake: FakeHub) -> None:
     fake.doors = {"devices": [door(DOOR_A, "Left", 0, device={"position": None})]}
     assert (await hub.doors())[DOOR_A].state is DoorState.UNKNOWN
+
+
+async def test_unreachable_stop_was_not_sent(
+    creds: Credentials, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close and stop have no deadline, but a failed connection is still certain."""
+    timeouts: list[aiohttp.ClientTimeout] = []
+
+    async def no_connection(self: Any, req: Any, traces: Any, timeout: Any) -> Any:
+        timeouts.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", no_connection)
+    async with aiohttp.ClientSession() as http:
+        hub = AtaHub("127.0.0.1", creds, http)
+        hub._session_id = hub._session_secret = "s"
+        hub._session_at = time.monotonic()
+        with pytest.raises(AtaConnectionError):
+            await hub.stop(DOOR_A)
+    assert [(t.connect, t.total) for t in timeouts] == [(10, 15)]
+
+
+async def start(*commands: Any) -> list[asyncio.Task[None]]:
+    """Send commands and leave them waiting for their results."""
+    tasks = [asyncio.create_task(c) for c in commands]
+    await asyncio.sleep(0.05)
+    return tasks
+
+
+@pytest.fixture
+def slow_result(monkeypatch: pytest.MonkeyPatch, fake: FakeHub) -> None:
+    monkeypatch.setattr(client_module, "ASYNC_RESULT_DELAY", 0.1)
+    fake.action_state = 1
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_refusal_with_two_commands_open(hub: AtaHub, fake: FakeHub) -> None:
+    tasks = await start(hub.open(DOOR_A), hub.stop(DOOR_B))
+    fake.doors = {"devices": [moving(DOOR_B, 50, 5)]}
+    fake.queue = [fake.done({"code": 5, "description": "locked"}, -1)]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert [type(r) for r in results] == [AtaNotConfirmedError] * 2
+    assert opens(fake) == 2
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_late_refusal_of_a_command_given_up_on(
+    hub: AtaHub, fake: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.open(DOOR_A)
+    fake.doors = {"devices": [moving(DOOR_A, 50, 5)]}
+    (stop,) = await start(hub.stop(DOOR_A))
+    fake.queue = [fake.done({"code": 5, "description": "locked"}, -1)]
+    with pytest.raises(AtaNotConfirmedError):
+        await stop
+
+
+@pytest.mark.usefixtures("slow_result")
+async def test_plain_result_with_two_commands_open(hub: AtaHub, fake: FakeHub) -> None:
+    fake.doors = {"devices": [moving(DOOR_B, 50, 5)]}
+    tasks = await start(hub.open(DOOR_A), hub.stop(DOOR_B))
+    fake.queue = [fake.done({})]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert [type(r) for r in results] == [AtaNotConfirmedError] * 2
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_status_older_than_the_command(hub: AtaHub, fake: FakeHub) -> None:
+    fake.action_state = 1
+    fake.doors = {"devices": [moving(DOOR_A, 60, 10)]}
+    old = [
+        fake.done({"devices": [door(DOOR_A, "Left", 0)]}),
+        fake.done({"devices": [moving(DOOR_A, 10, 10)]}),
+    ]
+    for command in (hub.close(DOOR_A), hub.set_light(DOOR_A, True)):
+        fake.queue = list(old)
+        with pytest.raises(AtaNotConfirmedError):
+            await command
+    fake.queue = list(old)
+    with pytest.raises(AtaNotConfirmedError):
+        await hub.set_parameter(DOOR_A, "auto_close_time", 0)
+
+
+@pytest.mark.usefixtures("no_delay")
+async def test_accepted_with_nothing_to_do(hub: AtaHub, fake: FakeHub) -> None:
+    """Door A is closed, still, its light off and its remote lockout on."""
+    fake.action_state = 1
+    await hub.close(DOOR_A)
+    await hub.stop(DOOR_A)
+    await hub.set_light(DOOR_A, False)
+    await hub.set_remote_lockout(DOOR_A, True)
+    await hub.open(DOOR_B)
+    fake.doors = {"devices": [door(DOOR_A, "Left", 50)]}
+    await hub.set_position(DOOR_A, 50)
+    for command in (
+        hub.close(DOOR_A),
+        hub.open(DOOR_A),
+        hub.set_position(DOOR_A, 60),
+        hub.set_light(DOOR_A, True),
+        hub.set_auxiliary(DOOR_A, True),
+        hub.command(DOOR_A, 5),
+    ):
+        with pytest.raises(AtaNotConfirmedError):
+            await command
+
+
+@pytest.mark.parametrize(
+    ("position", "rate", "shown"),
+    [(10, 10, True), (90, 10, False), (90, -10, True), (10, -10, False)],
+)
+@pytest.mark.usefixtures("no_delay")
+async def test_moving_towards_a_position(
+    hub: AtaHub, fake: FakeHub, position: int, rate: float, shown: bool
+) -> None:
+    fake.action_state = 1
+    fake.doors = {"devices": [moving(DOOR_A, position, rate)]}
+    command = hub.set_position(DOOR_A, 50)
+    if shown:
+        await command
+    else:
+        with pytest.raises(AtaNotConfirmedError):
+            await command
+
+
+@pytest.mark.parametrize("path", [ACTION, "app/connect"])
+async def test_redirects_are_not_followed(
+    hub: AtaHub, fake: FakeHub, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def moved(request: web.Request) -> web.Response:
+        fake.raw.append(request.path.lstrip("/"))
+        if len(fake.raw) > 1:
+            return web.json_response({"sessionId": "s", "sessionSecret": "sess"})
+        return web.Response(status=307, headers={"Location": f"/{path}"})
+
+    if path == ACTION:
+        await hub.connect()
+    fake.redirect = moved
+    with pytest.raises((AtaConnectionError, AtaNotConfirmedError), match="307"):
+        await hub.open(DOOR_A)
+    assert fake.raw == [path]
+
+
+async def test_slow_login_uses_up_the_limit(
+    hub: AtaHub, fake: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client_module, "COMMAND_MAX_AGE", 0.1)
+    pause = {"userAccess": {"nextAccess": int(time.time() * 1000) + 200}}
+    fake.session_reply = {"sessionId": "s", "sessionSecret": "sess", "data": pause}
+    with pytest.raises(AtaCommandExpiredError):
+        await hub.open(DOOR_A)
+    assert len(fake.connects) == 1
+    assert opens(fake) == 0
+
+
+async def test_change_gets_a_session_that_lasts(hub: AtaHub, fake: FakeHub) -> None:
+    await hub.connect()
+    hub._session_at -= client_module.SESSION_LIFETIME - 2
+    await hub.stop(DOOR_A)
+    await hub.close(DOOR_A)
+    assert fake.sessions == 1
+    await hub.open(DOOR_A)
+    assert fake.sessions == 2
