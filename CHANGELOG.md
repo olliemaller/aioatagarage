@@ -31,7 +31,8 @@
   spent.
 - A door rate that isn't a finite number, a `deviceOrder` that isn't a list, or a
   door that can't be read or has no ID, is a malformed reply too. Before, such a
-  door could be left out, or show up as an extra one.
+  door could be left out, or show up as an extra one. An empty slot in the list
+  isn't a door.
 
 ## 0.1.0
 

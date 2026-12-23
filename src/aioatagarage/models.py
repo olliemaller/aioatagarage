@@ -305,16 +305,19 @@ def parse_fetch(body: dict[str, Any]) -> dict[str, DoorStatus]:
     elif not isinstance(order, list):
         raise TypeError("deviceOrder is not a list")
     doors: dict[str, DoorStatus] = {}
-    for index, entry in enumerate(body.get("devices") or []):
-        if not isinstance(entry, dict):
-            if 0 < len(order) <= index:
-                continue  # after the last door
-            raise TypeError(f"door {index} is not an object")
+    entries = body.get("devices") or []
+    for index, entry in enumerate(entries):
         listed = order[index] if index < len(order) else None
+        if not isinstance(entry, dict):
+            if listed:
+                raise TypeError(f"door {listed} is not an object")
+            continue  # an empty slot
         device_id = device_id_of(entry) or (str(listed) if listed else None)
         if not device_id:
             raise ValueError(f"door {index} has no ID")
         doors[device_id] = parse_door(device_id, entry)
+    if entries and not order and not doors:
+        raise ValueError("no door can be read")
     return doors
 
 
