@@ -32,7 +32,7 @@ from .models import (
 from .pairing import pair
 from .transport import HubIdentity, hub_ssl_context, read_hub_id, read_hub_identity
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "CONTROL_PORT",
