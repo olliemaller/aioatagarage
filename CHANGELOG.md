@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - The hub's certificate is pinned at pairing (`Credentials.hub_fingerprint`). A
   device showing another one raises `AtaCertificateError` before any credential
