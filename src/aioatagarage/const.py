@@ -13,10 +13,20 @@ SDK_PORT: Final = 8991
 DISCOVERY_PORT: Final = 8453
 """UDP: the app broadcasts {"base":1} here and hubs answer with JSON."""
 
-CLOUD_URL: Final = "https://version2.smartdoordevices.com"
-"""SmartDoorDevices cloud. Contacted once, to redeem the app's activation code."""
+CLOUD_URL: Final = "https://ata.smartdoordevices.com"
+"""ATA's cloud. Contacted once, to redeem the app's activation code.
 
-DEFAULT_CLIENT_NAME: Final = "Home Assistant"
+The other brands' servers (version2, version3) refuse codes from the ATA app.
+"""
+
+CLOUD_HEADERS: Final = {
+    "User-Agent": "sddAndroid-2.21.1-python-client(35)",
+    "version": "2.21.1",
+    "app-version": "2.21.1",
+    "platform": "android",
+}
+
+DEFAULT_CLIENT_NAME: Final = "HomeAssistant"
 """How a paired client shows in the app's list of phones and in the log."""
 
 CONTROL_HEADERS: Final = {

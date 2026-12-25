@@ -81,16 +81,25 @@ async def test_aiohttp_fingerprint_cannot_reach_the_hub(
 
 
 @pytest.fixture
+def cloud_headers() -> list[Any]:
+    return []
+
+
+@pytest.fixture
 def cloud_reply() -> dict[str, str]:
     return {"phoneId": "phone", "phonePassword": "phone-pass", "phoneSecret": SECRET}
 
 
 @pytest.fixture
-async def cloud(cloud_reply: dict[str, str]) -> AsyncIterator[tuple[str, list[Any]]]:
+async def cloud(
+    cloud_reply: dict[str, str], cloud_headers: list[Any]
+) -> AsyncIterator[tuple[str, list[Any]]]:
     seen: list[Any] = []
+    headers = cloud_headers
 
     async def register(request: web.Request) -> web.Response:
         seen.append(await request.json())
+        headers.append(request.headers)
         if request.query:
             return web.Response(status=308, headers={"Location": "/app/remoteregister"})
         return web.json_response(cloud_reply)
@@ -223,3 +232,84 @@ async def test_pairing_does_not_follow_redirects(
     )
     assert status == 308
     assert len(seen) == 1
+
+
+async def test_registers_the_way_the_ata_app_does(
+    server: TestServer,
+    http: aiohttp.ClientSession,
+    cloud: tuple[str, list[Any]],
+    cloud_headers: list[Any],
+    fake: FakeHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seen on a real hub: codes from the ATA app are refused anywhere else."""
+    assert pairing.CLOUD_URL == "https://ata.smartdoordevices.com"
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    monkeypatch.setattr(pairing, "SDK_PORT", server.port)
+    fake.replies = {"app/v3migrate": "{}", "sdk/info": "{}", "sdk/message": "{}"}
+    url, seen = cloud
+    await pair(http, server.host, "12 34", "user-pass", cloud_url=url)
+    assert seen == [
+        {
+            "remoteRegistrationCode": "1234",
+            "userPassword": "user-pass",
+            "phoneName": "HomeAssistant",
+            "phoneModel": "HomeAssistant",
+        }
+    ]
+    assert cloud_headers[0]["version"] == cloud_headers[0]["app-version"] == "2.21.1"
+    assert cloud_headers[0]["platform"] == "android"
+    assert cloud_headers[0]["User-Agent"].startswith("sddAndroid-2.21.1")
+
+
+@pytest.mark.parametrize("session_checks", [True, False])
+async def test_the_cloud_certificate_is_checked(
+    server: TestServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    session_checks: bool,
+) -> None:
+    """The code and password never go to a server that can't prove who it is."""
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    seen: list[str] = []
+
+    async def register(request: web.Request) -> web.Response:
+        seen.append(await request.text())
+        return web.Response(status=403)
+
+    app = web.Application()
+    app.router.add_post("/app/remoteregister", register)
+    impostor = TestServer(app, scheme="https")
+    tls = hub_tls(tmp_path / "impostor")
+    tls.set_ciphers("DEFAULT")  # so only the certificate can be the problem
+    await impostor.start_server(ssl=tls)
+    try:
+        connector = aiohttp.TCPConnector(ssl=session_checks)
+        async with aiohttp.ClientSession(connector=connector) as http:
+            with pytest.raises(AtaConnectionError, match="not be verified") as err:
+                await pair(
+                    http,
+                    server.host,
+                    "code",
+                    "user-pass",
+                    cloud_url=str(impostor.make_url("")),
+                )
+    finally:
+        await impostor.close()
+    assert not isinstance(err.value, AtaCertificateError)  # that one is the hub's
+    assert seen == []
+
+
+async def test_a_code_for_another_hub_is_refused(
+    server: TestServer,
+    http: aiohttp.ClientSession,
+    cloud: tuple[str, list[Any]],
+    cloud_reply: dict[str, str],
+    fake: FakeHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pairing, "CONTROL_PORT", server.port)
+    cloud_reply["bsid"] = "another-hub"
+    with pytest.raises(AtaPairingError, match="another hub"):
+        await pair(http, server.host, "code", "user-pass", cloud_url=cloud[0])
+    assert fake.connects == []

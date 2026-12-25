@@ -84,12 +84,8 @@ read them back is known.
 5. Authenticate on the SDK port and set the user password.
 6. List the doors.
 
-Step 2 doesn't verify the cloud's TLS certificate, because its chain has been seen
-expired. Someone able to intercept that one request could read the activation code
-and password. To turn verification on, capture first:
-
-- the full chain the server sends (`openssl s_client -showcerts -servername
-  version2.smartdoordevices.com -connect version2.smartdoordevices.com:443`), from
-  two networks and on two dates;
-- whether it verifies against the public CAs now;
-- if not, whether its CA or key stays the same across a renewal, so it can be pinned.
+Step 2 goes to `ata.smartdoordevices.com`, whose certificate is checked against the
+public CAs. The servers used for the other brands, `version2` and `version3`, refused
+codes from the ATA app with HTTP 403 "Bad request", the same reply a made-up code
+gets. The request that worked had no `bsid` and carried the app's version headers;
+which of those matter hasn't been tested.

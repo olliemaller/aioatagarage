@@ -6,7 +6,7 @@ Share). The app shows a one-time activation code and the user's password.
 Steps, in the order the hub needs them:
 
 1. Read the hub ID from its TLS certificate, and pin that certificate.
-2. Redeem the code and password at the SmartDoorDevices cloud
+2. Redeem the code and password at ATA's cloud
    (`app/remoteregister`). It returns phoneId, phonePassword, the control
    secret and userId. This is the only cloud call this library ever makes.
 3. `app/connect` once, to check the hub accepts the new phone.
@@ -40,7 +40,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 from .client import AtaHub
-from .const import CLOUD_URL, CONTROL_PORT, DEFAULT_CLIENT_NAME, SDK_HEADERS, SDK_PORT
+from .const import (
+    CLOUD_HEADERS,
+    CLOUD_URL,
+    CONTROL_PORT,
+    DEFAULT_CLIENT_NAME,
+    SDK_HEADERS,
+    SDK_PORT,
+)
 from .crypto import (
     control_decrypt,
     control_encrypt,
@@ -210,21 +217,23 @@ class _Pairer:
                 return 200, await response.json(content_type=None)
         except TimeoutError as err:
             raise AtaConnectionError(f"timed out calling {url}") from err
+        except aiohttp.ClientConnectorCertificateError as err:
+            if url.startswith(self.cloud_url):  # not the hub's pinned certificate
+                raise AtaConnectionError(f"{url} could not be verified") from err
+            raise unreachable(url, err) from err
         except aiohttp.ClientError as err:
             raise unreachable(url, err) from err
         except ValueError as err:
             raise AtaConnectionError(f"unreadable reply from {url}") from err
 
     async def redeem(self, code: str, password: str) -> tuple[str, str, str]:
-        # The cloud's certificate chain has been seen expired, so verification
-        # is off: someone on the path could read this code and password.
-        # shortcut: unverified until its real chain is known, see docs/protocol.md.
         status, reply = await self.post(
             f"{self.cloud_url}/app/remoteregister",
-            ssl_arg=False,
+            # Not True: that would follow the session, which may not check.
+            ssl_arg=await asyncio.to_thread(ssl.create_default_context),
             timeout=20,
+            headers=CLOUD_HEADERS,
             json={
-                "bsid": self.hub_id,
                 "remoteRegistrationCode": code,
                 "userPassword": password,
                 "phoneName": self.client_name,
@@ -236,9 +245,7 @@ class _Pairer:
                 f"the activation code or password was refused (HTTP {status})"
             )
         if status != 200 or not isinstance(reply, dict):
-            raise AtaPairingError(
-                f"cloud registration failed: HTTP {status} {str(reply)[:120]}"
-            )
+            raise AtaPairingError(f"cloud registration failed: HTTP {status}")
         # Names only: the rest of the reply is secret.
         if missing := [
             key
@@ -246,6 +253,8 @@ class _Pairer:
             if not reply.get(key)
         ]:
             raise AtaPairingError(f"the cloud's reply has no {', '.join(missing)}")
+        if reply.get("bsid") not in (None, "", self.hub_id):
+            raise AtaPairingError("the activation code is for another hub")
         self.phone_id = str(reply["phoneId"])
         return (
             str(reply["phonePassword"]),
@@ -429,7 +438,7 @@ async def pair(
     pairer.hub_id = identity.hub_id
 
     phone_password, control_secret, user_id = await pairer.redeem(
-        activation_code.strip(), password
+        "".join(activation_code.split()), password
     )
     await pairer.check(phone_password, password)
 

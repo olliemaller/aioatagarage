@@ -8,9 +8,8 @@
 **Async Python client for ATA Syncro garage door openers, over your local network.**
 No cloud after pairing.
 
-ATA's Syncro V3 openers (and B&D openers with a Smart Phone Control hub) carry a
-built-in Wi-Fi hub made by SmartDoorDevices. The ATA app talks to it over HTTPS on
-port 8989. This library speaks the same protocol.
+ATA's Syncro V3 openers carry a built-in Wi-Fi hub made by SmartDoorDevices. The ATA
+app talks to it over HTTPS on port 8989. This library speaks the same protocol.
 
 | | |
 |---|---|
@@ -59,11 +58,6 @@ The hub only talks to phones it has paired with. Give this library its own user:
 Pairing also records the hub's certificate. From then on credentials are only sent
 to a device that shows the same one. If the hub's certificate really changes
 (`AtaCertificateError`), pair again.
-
-> [!WARNING]
-> The one cloud call in pairing doesn't verify the server's certificate, so pair
-> on a network you trust. [docs/protocol.md](docs/protocol.md#pairing) has the
-> details.
 
 Use a separate app user for each program. The hub keeps one session per user, so
 two programs sharing one user keep logging each other out.
