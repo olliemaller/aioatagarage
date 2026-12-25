@@ -105,7 +105,8 @@ refused.
 Two errors need care, because nothing is sent again for you:
 
 - `AtaCommandExpiredError`: the hub wasn't ready within 10 seconds, so the command
-  was **not** sent. Close, stop, light and lockout commands never expire.
+  was **not** sent. Close, stop, light and lockout commands and
+  `set_parameter` never expire.
 - `AtaNotConfirmedError`: it was sent, but no result came. The door **may** have
   moved, so read its state first.
 

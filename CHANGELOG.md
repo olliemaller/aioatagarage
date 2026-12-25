@@ -4,7 +4,7 @@
 
 - Pairing works with codes from the ATA app. They are redeemed at ATA's own server,
   `ata.smartdoordevices.com`: the server used before belongs to another brand and
-  refused every code.
+  refused them.
 - The server's certificate is now checked, so the code and password can't be read
   on the way.
 - Only codes from the ATA app can be redeemed. For another brand on the same hub, pass

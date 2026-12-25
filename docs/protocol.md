@@ -62,7 +62,7 @@ The reply's `messages` is a JSON string holding a list. Each entry has a
 | 18 / 19 | Auxiliary output on / off |
 | 20 / 21 | Remote lockout on / off |
 | 258 / 257 | Phone lockout on / off (sent as `{"base": code - 256}`) |
-| 32 to 49 | Position, `31 + percent / 5` for 5 to 95 % |
+| 32 to 50 | Position, `31 + percent / 5` for 5 to 95 % |
 
 Each door lists the commands it offers. For a toggle it offers the command that
 would flip it, so a door that offers "light off" has its light on.
