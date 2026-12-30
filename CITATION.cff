@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please credit it like this."
+title: aioatagarage
+type: software
+authors:
+  - family-names: Maller
+    given-names: Oliver
+    website: https://maller.com.au
+repository-code: https://github.com/olliemaller/aioatagarage
+license: MIT
